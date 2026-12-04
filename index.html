@@ -275,6 +275,14 @@ const dek=raw=>crypto.subtle.importKey('raw',raw,'AES-GCM',false,['encrypt','dec
 async function wrapRaw(pw,raw){const salt=crypto.getRandomValues(new Uint8Array(16)),k=await derive(pw,salt),iv=crypto.getRandomValues(new Uint8Array(12));return{salt:b64(salt),wk:{iv:b64(iv),ct:b64(await crypto.subtle.encrypt({name:'AES-GCM',iv},k,raw))}}}
 async function rawOf(d,pw){try{return new Uint8Array(await crypto.subtle.decrypt({name:'AES-GCM',iv:ub64(d.wk.iv)},await derive(pw,ub64(d.salt)),ub64(d.wk.ct)))}catch(e){throw'Mot de passe incorrect.'}}
 async function idExists(u){return(await db.doc(idP(u)).get()).exists}
+/* session SB4L : survit au rafraîchissement de l'onglet, partagée entre les applications ouvertes dans le même onglet, effacée à la déconnexion, à la fermeture de l'onglet ou après 2 h d'inactivité */
+const SESS='sb4l:session',SESS_TTL=2*3600e3;
+const ss=(()=>{try{const s=window.sessionStorage;s.setItem('sb4l:t','1');s.removeItem('sb4l:t');return s}catch(e){return null}})();
+function sessSave(u,raw){try{ss?.setItem(SESS,JSON.stringify({u,k:b64(raw),t:Date.now()}))}catch(e){}}
+function sessGet(){try{const x=JSON.parse(ss?.getItem(SESS)||'null');if(!x?.u||!x.k)return null;if(Date.now()-x.t>SESS_TTL){sessEnd();return null}return x}catch(e){return null}}
+function sessEnd(){try{if(!ss)return;for(const k of Object.keys(ss))if(k.startsWith(SESS))ss.removeItem(k)}catch(e){}}
+let sessT=0;['pointerdown','keydown'].forEach(ev=>addEventListener(ev,()=>{if(!S.u||Date.now()-sessT<30e3)return;sessT=Date.now();try{const x=JSON.parse(ss?.getItem(SESS)||'null');if(x&&x.u===S.u){x.t=sessT;ss.setItem(SESS,JSON.stringify(x))}}catch(e){}},true));
+async function sessResume(){const x=sessGet();if(!x)return null;try{if(!await idExists(x.u)){sessEnd();return null}const raw=ub64(x.k);return{u:x.u,K:{key:await dek(raw),raw}}}catch(e){sessEnd();return null}}
 async function idCreate(u,pw,nom){const raw=crypto.getRandomValues(new Uint8Array(32));await db.doc(idP(u)).set({v:2,...await wrapRaw(pw,raw),nom:nom||'',cree:new Date().toISOString()});return{key:await dek(raw),raw}}
 async function idUnlock(u,pw){const d=(await db.doc(idP(u)).get()).data();if(!d?.wk)return null;const raw=await rawOf(d,pw);return{key:await dek(raw),raw}}
 async function idRewrap(u,raw,pw){const d=(await db.doc(idP(u)).get()).data();await db.doc(idP(u)).set({...d,...await wrapRaw(pw,raw)})}
@@ -315,10 +323,13 @@ $('#lFile').onchange=e=>{const f=e.target.files[0];e.target.value='';if(f&&db)im
   db=makeDb();usr=null;
   if(!db.persistent)$('#lnote').textContent+=" Attention : ce navigateur bloque l'enregistrement, vos données seront perdues à la fermeture de la page.";
   $('#lgo').disabled=false;setMode(mode);
+  const R=await sessResume();if(R){const d=(await db.doc(famP(R.u)).get()).data();let cfg=null;try{cfg=d?.cfg?norm(await dec(R.K.key,d.cfg)):null}catch(e){}
+    let ct=d?.cfg?.ct;if(!d?.cfg&&canWrite){cfg=newCfg(CAT.g);const box=await enc(R.K.key,cfg);await db.doc(famP(R.u)).set({v:2,cfg:box,cree:new Date().toISOString()});ct=box.ct}
+    if(cfg){S.u=R.u;S.key=R.K.key;S.raw=R.K.raw;S.cfg=cfg;S.cfgCt=ct;start()}}
 })();
 
 /* ---------- synchronisation ---------- */
-function start(){
+function start(){sessSave(S.u,S.raw);
   $('#app').innerHTML='';render();
   const a=db.doc(accP()).onSnapshot(async s=>{const d=s.data();if(!d?.cfg||d.cfg.ct===S.cfgCt)return;try{S.cfg=norm(await dec(S.key,d.cfg));S.cfgCt=d.cfg.ct;render()}catch(e){toast('Le mot de passe a été changé ailleurs : reconnectez-vous.');logout()}},()=>{});
   let first=true;const tm=setTimeout(()=>toast('Les données mettent du temps à arriver…'),10000);
@@ -327,7 +338,7 @@ function start(){
     render();if(first&&!q.metadata.fromCache){first=false;genRec().catch(()=>{})}},()=>{clearTimeout(tm);toast('Synchronisation interrompue.')});
   S.unsub=[a,m];
 }
-function logout(){S.unsub.forEach(f=>f());Object.assign(S,{u:null,key:null,cfg:null,cfgCt:'',months:{},mct:{},unsub:[]});location.hash='';location.reload()}
+function logout(){sessEnd();S.unsub.forEach(f=>f());Object.assign(S,{u:null,key:null,cfg:null,cfgCt:'',months:{},mct:{},unsub:[]});location.hash='';location.reload()}
 
 let q=Promise.resolve();
 const serial=fn=>(q=q.catch(()=>{}).then(fn));
