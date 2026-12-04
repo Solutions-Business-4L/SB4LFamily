@@ -166,7 +166,9 @@ td.m,th.m{text-align:end;white-space:nowrap;font-variant-numeric:tabular-nums}
         <div class="err" id="lerr"></div>
         <button class="btn p" id="lgo" style="width:100%" disabled>Connexion…</button>
       </form>
-      <div class="note" id="lnote">Vos données sont chiffrées avec votre mot de passe : sans lui, personne ne peut les lire, et il ne peut pas être récupéré en cas d'oubli.</div>
+      <div class="note" id="lnote">Vos données sont chiffrées avec votre mot de passe : sans lui, personne ne peut les lire, et il ne peut pas être récupéré en cas d'oubli. Elles sont enregistrées dans ce navigateur : pour les retrouver sur un autre appareil, téléchargez une sauvegarde depuis Paramètres, puis importez-la ici.</div>
+      <button class="btn" id="lImp" type="button" style="width:100%;margin-top:12px">Importer une sauvegarde</button>
+      <input type="file" id="lFile" accept=".json,application/json" hidden>
     </div></div>
   </div>
 </div>
@@ -246,12 +248,48 @@ $('#fLog').addEventListener('submit',async ev=>{ev.preventDefault();const er=$('
   b.disabled=false;b.textContent=mode==='C'?'Créer mon compte':'Se connecter';
 });
 
+/* ---------- stockage dans le navigateur (remplace la base claude.ai) ---------- */
+function makeDb(){const P='sb4lfamily:';let ok=true;try{localStorage.setItem(P+'_t','1');localStorage.removeItem(P+'_t')}catch(e){ok=false}const mem=new Map();
+  const rd=k=>ok?localStorage.getItem(P+k):(mem.get(k)??null);
+  const wr=(k,v)=>{if(!ok){mem.set(k,v);return}try{localStorage.setItem(P+k,v)}catch(e){throw{code:'quota_exceeded'}}};
+  const rm=k=>{if(ok)localStorage.removeItem(P+k);else mem.delete(k)};
+  const keys=()=>ok?Object.keys(localStorage).filter(k=>k.startsWith(P)&&k!==P+'_t').map(k=>k.slice(P.length)):[...mem.keys()];
+  const subs=new Set(),notify=()=>subs.forEach(f=>{try{f()}catch(e){}});
+  window.addEventListener('storage',e=>{if(!e.key||e.key.startsWith(P))notify()});
+  const snap=path=>{const v=rd(path);let d;try{d=v?JSON.parse(v):undefined}catch(e){d=undefined}return{exists:d!==undefined,id:path.split('/').pop(),data:()=>d}};
+  const doc=path=>({get:async()=>snap(path),
+    set:async o=>{wr(path,JSON.stringify(o));notify()},
+    update:async o=>{wr(path,JSON.stringify({...(snap(path).data()||{}),...o}));notify()},
+    delete:async()=>{rm(path);notify()},
+    acquire:async()=>({acquired:true}),
+    onSnapshot(cb){const f=()=>cb(snap(path));subs.add(f);setTimeout(f,0);return()=>subs.delete(f)}});
+  const list=cp=>{const pre=cp+'/';return keys().filter(k=>k.startsWith(pre)&&!k.slice(pre.length).includes('/')).sort()};
+  const collection=cp=>({doc:id=>doc(cp+'/'+id),
+    onSnapshot(cb){const f=()=>cb({docs:list(cp).map(snap),metadata:{fromCache:false}});subs.add(f);setTimeout(f,0);return()=>subs.delete(f)}});
+  return{doc,collection,list,persistent:ok}}
+
+/* ---------- fichiers : rapport PDF et sauvegardes ---------- */
+async function saveFile(filename,data,type){
+  try{const dl=await window.claude?.use?.('downloads');if(dl){await dl.save({filename,data:typeof data==='string'?te.encode(data).buffer:data});return}}catch(e){if(e?.code==='declined')throw e}
+  const url=URL.createObjectURL(new Blob([data],{type}));const a=document.createElement('a');a.href=url;a.download=filename;document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),5000)}
+async function exportBackup(){const u=S.u,docs={},main=db.doc('comptes/'+u);docs['comptes/'+u]=(await main.get()).data();
+  for(const p of db.list('comptes/'+u+'/mois'))docs[p]=(await db.doc(p).get()).data();
+  await saveFile(`SB4LFamily_sauvegarde_${u}_${today()}.json`,JSON.stringify({app:'SB4LFamily',v:1,u,cree:new Date().toISOString(),docs}),'application/json')}
+async function importBackup(file){const er=$('#lerr');er.textContent='';let b;
+  try{b=JSON.parse(await file.text())}catch(e){er.textContent="Ce fichier n'est pas une sauvegarde SB4LFamily.";return}
+  const u=b?.u,docs=b?.docs,main='comptes/'+u,okP=p=>p===main||(p.startsWith(main+'/mois/')&&/^\d{4}-\d\d$/.test(p.slice(main.length+6)));
+  if(b?.app!=='SB4LFamily'||typeof u!=='string'||!/^[a-z0-9._-]{3,30}$/.test(u)||!docs||typeof docs!=='object'||!docs[main]?.salt||!Object.keys(docs).every(okP)){er.textContent="Ce fichier n'est pas une sauvegarde SB4LFamily valide.";return}
+  if((await db.doc('comptes/'+u).get()).exists&&!await ask(`Remplacer le compte « ${u} » ?`,'Les données de ce compte dans ce navigateur seront remplacées par celles de la sauvegarde.'))return;
+  try{for(const p of db.list('comptes/'+u+'/mois'))if(!docs[p])await db.doc(p).delete();
+    for(const[p,d]of Object.entries(docs))await db.doc(p).set(d);
+    setMode('L');$('#lu').value=u;$('#lp').focus();toast(`Sauvegarde de « ${u} » importée : saisissez votre mot de passe.`)}catch(e){er.textContent=errMsg(e)}}
+$('#lImp').onclick=()=>$('#lFile').click();
+$('#lFile').onchange=e=>{const f=e.target.files[0];e.target.value='';if(f&&db)importBackup(f)};
+
 (async()=>{
-  const t=setTimeout(()=>{if(!db)$('#lerr').textContent="La base de données ne répond pas encore…"},10000);
-  if(!window.crypto?.subtle){$('#lerr').textContent="Ce navigateur ne permet pas le chiffrement : ouvrez la page dans un navigateur récent.";return}
-  db=await window.claude?.use?.('db')??null;usr=await window.claude?.use?.('user')??null;clearTimeout(t);
-  if(!db){$('#lerr').textContent="Connectez-vous à claude.ai et ouvrez cette page depuis son lien partagé pour utiliser l'application.";$('#lgo').textContent='Indisponible';return}
-  if(usr){try{if(await usr.can('data.write')===false){canWrite=false;$('#lnote').textContent+=" Votre accès à cette page est en lecture seule : demandez au propriétaire un accès en écriture pour enregistrer des opérations."}}catch(e){}}
+  if(!window.crypto?.subtle){$('#lerr').textContent="Ce navigateur ne permet pas le chiffrement : ouvrez la page dans un navigateur récent, à une adresse en https.";$('#lgo').textContent='Indisponible';return}
+  db=makeDb();usr=null;
+  if(!db.persistent)$('#lnote').textContent+=" Attention : ce navigateur bloque l'enregistrement, vos données seront perdues à la fermeture de la page.";
   $('#lgo').disabled=false;setMode(mode);
 })();
 
@@ -504,7 +542,7 @@ async function report(){dlg.classList.add('wide');openD('<h2>Préparation du rap
   <p class="muted" style="margin-top:12px">Pour imprimer : téléchargez le PDF, ouvrez-le, puis utilisez « Imprimer » ou « Partager » de votre téléphone ou ordinateur.</p>`;
   $('#rC').onclick=closeD;
   $('#rD').onclick=async()=>{const b=$('#rD');b.disabled=true;b.textContent='Création du PDF…';
-    try{const buf=await makePdf(R);const dl=await window.claude?.use?.('downloads');if(!dl)throw{code:'unavailable'};await dl.save({filename:`SB4LFamily_rapport_${R.from}_${R.to}.pdf`,data:buf});toast('PDF enregistré.')}
+    try{const buf=await makePdf(R);await saveFile(`SB4LFamily_rapport_${R.from}_${R.to}.pdf`,buf,'application/pdf');toast('PDF enregistré.')}
     catch(e){toast(e?.code==='declined'?'Téléchargement annulé.':e?.code==='host_unavailable'?"Cette appli ne peut pas enregistrer de fichiers : ouvrez la page dans un navigateur.":e?.code==='unavailable'?'Téléchargement indisponible ici.':'Le PDF n’a pas pu être créé, réessayez.')}
     b.disabled=false;b.textContent='Télécharger le PDF'}}
 
@@ -554,7 +592,8 @@ function vPar(){const c=S.cfg,chips=(t)=>(t==='E'?c.catE:c.catS).map((k,i)=>`<sp
   ${canWrite?'<div class="row" style="margin-top:12px"><input id="nE" placeholder="Nouvelle source"><button class="btn" data-ca="E" style="flex:0 0 auto">Ajouter</button></div>':''}</section>
  <section class="card"><h3>Rubriques de dépenses</h3><p class="sub">Apparaissent dans la liste déroulante des sorties.</p><div class="chips">${chips('S')}</div>
   ${canWrite?'<div class="row" style="margin-top:12px"><input id="nS" placeholder="Nouvelle rubrique"><button class="btn" data-ca="S" style="flex:0 0 auto">Ajouter</button></div>':''}</section>
- <section class="card wide"><h3>Exporter</h3><p class="sub">Copie toutes les opérations au format CSV, à coller dans Excel.</p><button class="btn" id="pCsv">Copier en CSV</button></section></div>`}
+ <section class="card wide"><h3>Sauvegarde et export</h3><p class="sub">Vos données sont enregistrées dans ce navigateur. Téléchargez régulièrement une sauvegarde : elle reste chiffrée avec votre mot de passe, et s'importe depuis l'écran de connexion d'un autre appareil. Le CSV copie toutes les opérations, à coller dans Excel.</p>
+  <div style="display:flex;gap:10px;flex-wrap:wrap"><button class="btn p" id="pBak">Télécharger une sauvegarde</button><button class="btn" id="pCsv">Copier en CSV</button></div></section></div>`}
 
 /* ---------- événements ---------- */
 function bind(){const A=$('#app');
@@ -585,6 +624,7 @@ function bind(){const A=$('#app');
   A.querySelectorAll('[data-cr]').forEach(b=>b.onclick=async()=>{const t=b.dataset.cr[0],i=+b.dataset.cr.slice(1),k=t==='E'?'catE':'catS',n=S.cfg[k][i];const v=(await ask('Renommer la rubrique','Le nouveau nom s’applique aussi aux opérations déjà enregistrées.',n))?.trim();if(!v||v===n)return;
     try{await saveCfg(c=>{c[k]=c[k].map(x=>x===n?v:x);for(const r of c.rec)if(r.t===t&&r.cat===n)r.cat=v});for(const[mk,ops]of Object.entries(S.months))if(ops.some(o=>o.t===t&&o.cat===n))await mutMonth(mk,l=>l.map(o=>o.t===t&&o.cat===n?{...o,cat:v}:o));toast('Rubrique renommée.')}catch(e){toast(errMsg(e))}});
   on('#pPwB','click',chPw);
+  on('#pBak','click',()=>exportBackup().then(()=>toast('Sauvegarde téléchargée.'),e=>toast(e?.code==='declined'?'Téléchargement annulé.':'La sauvegarde n’a pas pu être créée.')));
   on('#pCsv','click',async()=>{const rows=[['Date','Type','Rubrique','Motif','Montant','Devise','Taux','Montant FC','Montant USD'],...allOps().sort((a,b)=>a.d.localeCompare(b.d)).map(o=>[o.d,o.t==='E'?'Entrée':'Sortie',o.cat,o.motif,o.m,o.dev,o.tx,Math.round(o.dev==='FC'?o.m:o.m*o.tx),(o.dev==='USD'?o.m:o.m/o.tx).toFixed(2)])];
     const csv=rows.map(r=>r.map(x=>{x=String(x??'');return /[;"\n]/.test(x)?'"'+x.replace(/"/g,'""')+'"':x}).join(';')).join('\n');try{await navigator.clipboard.writeText(csv);toast('CSV copié : collez-le dans Excel.')}catch(e){toast('Copie refusée par le navigateur.')}});
 }
