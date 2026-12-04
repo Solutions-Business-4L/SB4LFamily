@@ -126,6 +126,7 @@ td.m,th.m{text-align:end;white-space:nowrap;font-variant-numeric:tabular-nums}
 .login .hero svg{width:min(340px,85%);height:auto}
 .login .f{padding:clamp(24px,5vw,64px);display:flex;align-items:center;justify-content:center}
 .login .f>div{width:min(400px,100%)}
+.sso{display:flex;gap:8px;align-items:center;font-size:13px;color:var(--co2);margin-top:12px}.sso svg{width:18px;height:18px;flex:none}
 .err{color:var(--out);font-size:14px;min-height:20px;margin-top:8px}
 .note{background:#17140c;border:1px solid #3a3120;border-radius:12px;padding:10px 12px;font-size:14px;margin-top:14px;color:#d9cfb4}
 .chips{display:flex;flex-wrap:wrap;gap:6px;margin-top:8px}
@@ -166,6 +167,7 @@ td.m,th.m{text-align:end;white-space:nowrap;font-variant-numeric:tabular-nums}
         <div class="err" id="lerr"></div>
         <button class="btn p" id="lgo" style="width:100%" disabled>Connexion…</button>
       </form>
+      <div class="sso"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="8" r="4"/><path d="M4 21a8 8 0 0 1 16 0"/></svg>Un seul compte SB4L pour SB4LFamily, SB4LMoney et les autres applications SB4L.</div>
       <div class="note" id="lnote">Vos données sont chiffrées avec votre mot de passe : sans lui, personne ne peut les lire, et il ne peut pas être récupéré en cas d'oubli. Elles sont enregistrées dans ce navigateur : pour les retrouver sur un autre appareil, téléchargez une sauvegarde depuis Paramètres, puis importez-la ici.</div>
       <button class="btn" id="lImp" type="button" style="width:100%;margin-top:12px">Importer une sauvegarde</button>
       <input type="file" id="lFile" accept=".json,application/json" hidden>
@@ -203,9 +205,9 @@ async function dec(key,box){const pt=await crypto.subtle.decrypt({name:'AES-GCM'
 
 /* ---------- état ---------- */
 let db=null,usr=null,canWrite=true,mode='L';
-const S={u:null,key:null,cfg:null,cfgCt:'',months:{},mct:{},aff:'USD',tab:'dash',f:{},o:{m:'',t:'',c:'',q:''},unsub:[],pending:false};
+const S={u:null,key:null,raw:null,cfg:null,cfgCt:'',months:{},mct:{},aff:'USD',tab:'dash',f:{},o:{m:'',t:'',c:'',q:''},unsub:[],pending:false};
 try{const a=localStorage.getItem('bf_aff');if(a)S.aff=a;S.gran=localStorage.getItem('bf_gran')||'s'}catch(e){S.gran='s'}
-const accP=()=>'comptes/'+S.u, monC=()=>db.collection('comptes/'+S.u+'/mois');
+const famP=u=>'family/comptes/'+u,accP=()=>famP(S.u), monC=()=>db.collection(famP(S.u)+'/mois');
 const allOps=()=>Object.values(S.months).flat();
 const val=o=>S.aff==='USD'?(o.dev==='USD'?o.m:o.m/o.tx):(o.dev==='FC'?o.m:o.m*o.tx);
 const usd=o=>o.dev==='USD'?o.m:o.m/o.tx;
@@ -228,28 +230,27 @@ $('#fLog').addEventListener('submit',async ev=>{ev.preventDefault();const er=$('
   if(mode==='C'){if(pw.length<6){er.textContent='Mot de passe : 6 caractères minimum.';return}if(pw!==$('#lp2').value){er.textContent='Les deux mots de passe ne correspondent pas.';return}if(!canWrite){er.textContent="Votre accès est en lecture seule : impossible de créer un compte.";return}}
   const b=$('#lgo');b.disabled=true;b.textContent='Patientez…';
   try{
-    const ref=db.doc('comptes/'+u);
+    const ref=db.doc(famP(u));let K,msg='';
     if(mode==='C'){
-      const l=await ref.acquire({holder:uid(),ttlMs:8000});if(!l.acquired)throw'Cet identifiant est en cours de création, réessayez.';
-      const s=await ref.get();if(s.exists&&s.data()?.salt)throw'Cet identifiant est déjà pris.';
-      const salt=crypto.getRandomValues(new Uint8Array(16)),key=await derive(pw,salt),c=CAT[$('#lcat').value]||{E:[],S:[]};
-      const cfg={taux:2360,tauxHist:[{d:today(),t:2360}],obj:[],objP:'',catE:[...c.E],catS:[...c.S],catEp:c.S.filter(x=>/^[ée]pargne/i.test(x)),rec:[]};
-      const box=await enc(key,cfg);
-      await ref.set({v:1,salt:b64(salt),ver:await enc(key,'ok'),cfg:box,cree:new Date().toISOString()});
-      S.u=u;S.key=key;S.cfg=cfg;S.cfgCt=box.ct;
+      if(await idExists(u)||legacy(u))throw"Ce nom d'utilisateur existe déjà dans SB4L : connectez-vous avec votre mot de passe.";
+      K=await idCreate(u,pw);const cfg=newCfg(CAT[$('#lcat').value]||{E:[],S:[]}),box=await enc(K.key,cfg);
+      await ref.set({v:2,cfg:box,cree:new Date().toISOString()});
+      S.cfg=cfg;S.cfgCt=box.ct;msg='Compte SB4L créé. Bienvenue sur SB4LFamily !';
     }else{
-      const s=await ref.get(),d=s.exists?s.data():null;if(!d?.salt)throw'Compte introuvable.';
-      const key=await derive(pw,ub64(d.salt));
-      try{if(await dec(key,d.ver)!=='ok')throw 0}catch(e){throw'Mot de passe incorrect.'}
-      S.u=u;S.key=key;S.cfg=norm(await dec(key,d.cfg));S.cfgCt=d.cfg.ct;
+      K=await idUnlock(u,pw);if(!K){K=await migrate(u,pw);if(!K)throw'Compte introuvable.'}
+      const d=(await ref.get()).data();
+      if(d?.cfg){try{S.cfg=norm(await dec(K.key,d.cfg))}catch(e){throw'Les données SB4LFamily de ce navigateur ne correspondent pas à ce compte.'}S.cfgCt=d.cfg.ct}
+      else{const cfg=newCfg(CAT.g),box=await enc(K.key,cfg);await ref.set({v:2,cfg:box,cree:new Date().toISOString()});S.cfg=cfg;S.cfgCt=box.ct;msg='Bienvenue sur SB4LFamily : votre compte SB4L a été reconnu.'}
     }
-    $('#lp').value='';$('#lp2').value='';start();
+    S.u=u;S.key=K.key;S.raw=K.raw;
+    $('#lp').value='';$('#lp2').value='';start();if(msg)toast(msg);
   }catch(e){er.textContent=typeof e==='string'?e:'Connexion impossible pour le moment, réessayez.';}
   b.disabled=false;b.textContent=mode==='C'?'Créer mon compte':'Se connecter';
 });
+const newCfg=c=>({taux:2360,tauxHist:[{d:today(),t:2360}],obj:[],objP:'',catE:[...c.E],catS:[...c.S],catEp:c.S.filter(x=>/^[ée]pargne/i.test(x)),rec:[]});
 
-/* ---------- stockage dans le navigateur (remplace la base claude.ai) ---------- */
-function makeDb(){const P='sb4lfamily:';let ok=true;try{localStorage.setItem(P+'_t','1');localStorage.removeItem(P+'_t')}catch(e){ok=false}const mem=new Map();
+/* ---------- stockage dans le navigateur (identique à SB4LMoney) ---------- */
+function makeDb(){const P='sb4l:';let ok=true;try{localStorage.setItem(P+'_t','1');localStorage.removeItem(P+'_t')}catch(e){ok=false}const mem=new Map();
   const rd=k=>ok?localStorage.getItem(P+k):(mem.get(k)??null);
   const wr=(k,v)=>{if(!ok){mem.set(k,v);return}try{localStorage.setItem(P+k,v)}catch(e){throw{code:'quota_exceeded'}}};
   const rm=k=>{if(ok)localStorage.removeItem(P+k);else mem.delete(k)};
@@ -266,23 +267,46 @@ function makeDb(){const P='sb4lfamily:';let ok=true;try{localStorage.setItem(P+'
   const list=cp=>{const pre=cp+'/';return keys().filter(k=>k.startsWith(pre)&&!k.slice(pre.length).includes('/')).sort()};
   const collection=cp=>({doc:id=>doc(cp+'/'+id),
     onSnapshot(cb){const f=()=>cb({docs:list(cp).map(snap),metadata:{fromCache:false}});subs.add(f);setTimeout(f,0);return()=>subs.delete(f)}});
-  return{doc,collection,list,persistent:ok}}
+  return{doc,collection,list,peek:p=>snap(p).data(),persistent:ok}}
+
+/* ---------- compte SB4L, commun à toutes les applications SB4L ---------- */
+const idP=u=>'id/'+u;
+const dek=raw=>crypto.subtle.importKey('raw',raw,'AES-GCM',false,['encrypt','decrypt']);
+async function wrapRaw(pw,raw){const salt=crypto.getRandomValues(new Uint8Array(16)),k=await derive(pw,salt),iv=crypto.getRandomValues(new Uint8Array(12));return{salt:b64(salt),wk:{iv:b64(iv),ct:b64(await crypto.subtle.encrypt({name:'AES-GCM',iv},k,raw))}}}
+async function rawOf(d,pw){try{return new Uint8Array(await crypto.subtle.decrypt({name:'AES-GCM',iv:ub64(d.wk.iv)},await derive(pw,ub64(d.salt)),ub64(d.wk.ct)))}catch(e){throw'Mot de passe incorrect.'}}
+async function idExists(u){return(await db.doc(idP(u)).get()).exists}
+async function idCreate(u,pw,nom){const raw=crypto.getRandomValues(new Uint8Array(32));await db.doc(idP(u)).set({v:2,...await wrapRaw(pw,raw),nom:nom||'',cree:new Date().toISOString()});return{key:await dek(raw),raw}}
+async function idUnlock(u,pw){const d=(await db.doc(idP(u)).get()).data();if(!d?.wk)return null;const raw=await rawOf(d,pw);return{key:await dek(raw),raw}}
+async function idRewrap(u,raw,pw){const d=(await db.doc(idP(u)).get()).data();await db.doc(idP(u)).set({...d,...await wrapRaw(pw,raw)})}
+
+/* ---------- reprise des comptes de la version précédente ---------- */
+const OLD='sb4lfamily:comptes/';
+const legacy=u=>{try{return JSON.parse(localStorage.getItem(OLD+u)||'null')}catch(e){return null}};
+async function migrate(u,pw){const L=legacy(u);if(!L?.salt)return null;const k0=await derive(pw,ub64(L.salt));try{if(await dec(k0,L.ver)!=='ok')throw 0}catch(e){throw'Mot de passe incorrect.'}
+  const K=await idCreate(u,pw);await db.doc(famP(u)).set({v:2,cfg:await enc(K.key,await dec(k0,L.cfg)),cree:L.cree||new Date().toISOString()});
+  const pre=OLD+u+'/mois/';for(const k of Object.keys(localStorage).filter(k=>k.startsWith(pre))){await db.doc(famP(u)+'/mois/'+k.slice(pre.length)).set(await enc(K.key,await dec(k0,JSON.parse(localStorage.getItem(k)))));localStorage.removeItem(k)}
+  localStorage.removeItem(OLD+u);return K}
 
 /* ---------- fichiers : rapport PDF et sauvegardes ---------- */
 async function saveFile(filename,data,type){
   try{const dl=await window.claude?.use?.('downloads');if(dl){await dl.save({filename,data:typeof data==='string'?te.encode(data).buffer:data});return}}catch(e){if(e?.code==='declined')throw e}
   const url=URL.createObjectURL(new Blob([data],{type}));const a=document.createElement('a');a.href=url;a.download=filename;document.body.appendChild(a);a.click();a.remove();setTimeout(()=>URL.revokeObjectURL(url),5000)}
-async function exportBackup(){const u=S.u,docs={},main=db.doc('comptes/'+u);docs['comptes/'+u]=(await main.get()).data();
-  for(const p of db.list('comptes/'+u+'/mois'))docs[p]=(await db.doc(p).get()).data();
-  await saveFile(`SB4LFamily_sauvegarde_${u}_${today()}.json`,JSON.stringify({app:'SB4LFamily',v:1,u,cree:new Date().toISOString(),docs}),'application/json')}
-async function importBackup(file){const er=$('#lerr');er.textContent='';let b;
-  try{b=JSON.parse(await file.text())}catch(e){er.textContent="Ce fichier n'est pas une sauvegarde SB4LFamily.";return}
-  const u=b?.u,docs=b?.docs,main='comptes/'+u,okP=p=>p===main||(p.startsWith(main+'/mois/')&&/^\d{4}-\d\d$/.test(p.slice(main.length+6)));
-  if(b?.app!=='SB4LFamily'||typeof u!=='string'||!/^[a-z0-9._-]{3,30}$/.test(u)||!docs||typeof docs!=='object'||!docs[main]?.salt||!Object.keys(docs).every(okP)){er.textContent="Ce fichier n'est pas une sauvegarde SB4LFamily valide.";return}
-  if((await db.doc('comptes/'+u).get()).exists&&!await ask(`Remplacer le compte « ${u} » ?`,'Les données de ce compte dans ce navigateur seront remplacées par celles de la sauvegarde.'))return;
-  try{for(const p of db.list('comptes/'+u+'/mois'))if(!docs[p])await db.doc(p).delete();
-    for(const[p,d]of Object.entries(docs))await db.doc(p).set(d);
-    setMode('L');$('#lu').value=u;$('#lp').focus();toast(`Sauvegarde de « ${u} » importée : saisissez votre mot de passe.`)}catch(e){er.textContent=errMsg(e)}}
+const APP='SB4LFamily',appPaths=u=>[famP(u),...db.list(famP(u)+'/mois')],okP=(u,p)=>p===idP(u)||p===famP(u)||(p.startsWith(famP(u)+'/mois/')&&/^\d{4}-\d\d$/.test(p.slice(famP(u).length+6)));
+async function exportBackup(){const u=S.u,docs={};for(const p of[idP(u),...appPaths(u)]){const d=db.peek(p);if(d!==undefined)docs[p]=d}
+  await saveFile(`${APP}_sauvegarde_${u}_${today()}.json`,JSON.stringify({app:APP,v:2,u,cree:new Date().toISOString(),docs}),'application/json')}
+async function importBackup(file){const er=$('#lerr');er.textContent='';const pw=$('#lp').value;
+  if(!pw){er.textContent="Saisissez d'abord votre mot de passe, puis importez la sauvegarde.";return}
+  let b;try{b=JSON.parse(await file.text())}catch(e){er.textContent=`Ce fichier n'est pas une sauvegarde ${APP}.`;return}
+  const u=b?.u,docs=b?.docs;
+  if(b?.app!==APP||b?.v!==2||typeof u!=='string'||!/^[a-z0-9._-]{3,30}$/.test(u)||!docs||typeof docs!=='object'||!docs[idP(u)]?.wk||!Object.keys(docs).every(p=>okP(u,p))){er.textContent=`Ce fichier n'est pas une sauvegarde ${APP} valide.`;return}
+  let B;try{B=await rawOf(docs[idP(u)],pw)}catch(e){er.textContent='Mot de passe incorrect pour cette sauvegarde.';return}
+  const local=db.peek(idP(u));
+  if(local?.wk){let L=null;try{L=await rawOf(local,pw)}catch(e){}
+    if(!L||b64(L)!==b64(B)){if(!await ask(`Remplacer le compte SB4L « ${u} » de ce navigateur ?`,'Ce navigateur contient un autre compte portant ce nom. S’il est remplacé, les données des autres applications SB4L de ce compte, dans ce navigateur, ne pourront plus être lues.'))return;await db.doc(idP(u)).set(docs[idP(u)])}}
+  else await db.doc(idP(u)).set(docs[idP(u)]);
+  try{for(const p of appPaths(u))if(!docs[p])await db.doc(p).delete();
+    for(const[p,d]of Object.entries(docs))if(p!==idP(u))await db.doc(p).set(d);
+    setMode('L');$('#lu').value=u;$('#lp').value=pw;$('#fLog').requestSubmit()}catch(e){er.textContent=errMsg(e)}}
 $('#lImp').onclick=()=>$('#lFile').click();
 $('#lFile').onchange=e=>{const f=e.target.files[0];e.target.value='';if(f&&db)importBackup(f)};
 
@@ -583,7 +607,7 @@ function vPar(){const c=S.cfg,chips=(t)=>(t==='E'?c.catE:c.catS).map((k,i)=>`<sp
   ${canWrite?'<button class="btn p" id="gAdd" style="margin-top:12px">+ Ajouter un objectif</button>':''}</section>
  <section class="card"><h3>Ce qui compte comme épargne</h3><p class="sub">Touchez les rubriques de sorties qui sont en réalité de l'argent mis de côté (compte épargne, tontine, placement…). Elles comptent alors comme épargne et non comme dépense dans les objectifs et la courbe.</p>
   <div class="chips">${c.catS.map(k=>`<button class="tg" data-ep="${esc(k)}" aria-pressed="${(c.catEp||[]).includes(k)}" ${canWrite?'':'disabled'}>${esc(k)}</button>`).join('')}</div>
-  <h3 style="margin-top:22px">Mot de passe</h3><p class="sub">Toutes les données sont rechiffrées ; les autres personnes connectées devront utiliser le nouveau.</p>
+  <h3 style="margin-top:22px">Mot de passe</h3><p class="sub">Le nouveau mot de passe vaut pour toutes les applications SB4L (SB4LFamily, SB4LMoney…).</p>
   <label for="pw0">Mot de passe actuel</label><input id="pw0" type="password" autocomplete="current-password">
   <label for="pw1">Nouveau mot de passe</label><input id="pw1" type="password" autocomplete="new-password">
   <label for="pw2">Confirmer</label><input id="pw2" type="password" autocomplete="new-password">
@@ -630,11 +654,8 @@ function bind(){const A=$('#app');
 }
 
 async function chPw(){const a=$('#pw0').value,b=$('#pw1').value;if(b.length<6)return toast('Nouveau mot de passe : 6 caractères minimum.');if(b!==$('#pw2').value)return toast('La confirmation ne correspond pas.');
-  try{const d=(await db.doc(accP()).get()).data();const k0=await derive(a,ub64(d.salt));try{await dec(k0,d.ver)}catch(e){return toast('Mot de passe actuel incorrect.')}
-    const salt=crypto.getRandomValues(new Uint8Array(16)),k=await derive(b,salt);
-    await serial(async()=>{for(const[mk,ops]of Object.entries(S.months)){const box=await enc(k,{ops});await monC().doc(mk).set(box);S.mct[mk]=box.ct}
-      const cb=await enc(k,S.cfg);await db.doc(accP()).set({...d,salt:b64(salt),ver:await enc(k,'ok'),cfg:cb});S.cfgCt=cb.ct;S.key=k});
-    ['#pw0','#pw1','#pw2'].forEach(i=>$(i).value='');toast('Mot de passe changé.')}catch(e){toast(errMsg(e))}}
+  try{try{await idUnlock(S.u,a)}catch(e){return toast('Mot de passe actuel incorrect.')}
+    await idRewrap(S.u,S.raw,b);['#pw0','#pw1','#pw2'].forEach(i=>$(i).value='');toast('Mot de passe changé pour toutes les applications SB4L.')}catch(e){toast(errMsg(e))}}
 
 /* ---------- boîtes de dialogue ---------- */
 const ov=$('#ov'),dlg=$('#dlg');
